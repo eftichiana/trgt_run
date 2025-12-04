@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+from pathlib import Path
+import gzip
+import shutil
+
+def run_cmd(cmd, check=True):
+    """Run a command safely, return (returncode, stdout, stderr)."""
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        if check and result.returncode != 0:
+            print(f"\nERROR running command: {' '.join(cmd)}")
+            print(result.stderr)
+            return result.returncode, result.stdout, result.stderr
+        return result.returncode, result.stdout, result.stderr
+    except FileNotFoundError:
+        print(f"Command not found: {cmd[0]}")
+        return 1, "", f"Command not found: {cmd[0]}"
+
+def ask_yes_no(question):
+    while True:
+        ans = input(question + " (y/n): ").strip().lower()
+        if ans in ('y', 'yes'):
+            return True
+        elif ans in ('n', 'no'):
+            return False
+        else:
+            print("Please enter 'y' or 'n'.")
+
+def prompt_path(prompt, must_exist=True, is_dir=False, allowed_exts=None):
+    while True:
+        path_str = input(prompt).strip()
+        path = Path(path_str)
+        if must_exist:
+            if not path.exists():
+                print(f"Path '{path}' does not exist. Please try again.")
+                continue
+            if is_dir and not path.is_dir():
+                print(f"Path '{path}' is not a directory. Please try again.")
+                continue
+            if not is_dir and not path.is_file():
+                print(f"Path '{path}' is not a file. Please try again.")
+                continue
+        else:
+            if is_dir and not path.exists():
+                try:
+                    path.mkdir(parents=True, exist_ok=True)
+                    print(f"Created directory: {path}")
+                except Exception as e:
+                    print(f"Could not create directory '{path}': {e}")
+                    continue
+        if allowed_exts and not any(str(path).lower().endswith(ext.lower()) for ext in allowed_exts):
+            exts_str = ", ".join(allowed_exts)
+            print(f"File must have one of these extensions: {exts_str}. Please try again.")
+            continue
+        return path
+
+def find_bam_files(folder):
+    """Recursively find all BAM files under folder."""
+    bam_files = []
+    for root, dirs, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(".bam"):
+                bam_files.append(Path(root) / f)
+    return bam_files
+
+def bam_has_mapped_reads(bam_path):
+    cmd = ["samtools", "view", "-c", "-F", "4", str(bam_path)]
+    ret, out, err = run_cmd(cmd, check=False)
+    if ret != 0:
+        print(f"Error checking BAM mapped reads: {err}")
+        return False
+    try:
+        count = int(out.strip())
+        return count > 0
+    except ValueError:
+        return False
+
+def extract_trids_from_vcf(vcf_path):
+    unique_ids = set()
+    try:
+        with gzip.open(vcf_path, 'rt') as f:
+            for line in f:
+                if line.startswith('#'):
+                    continue
+                fields = line.strip().split('\t')
+                if len(fields) > 7:
+                    info = fields[7]
+                    for entry in info.split(';'):
+                        if entry.startswith('TRID='):
+                            trid = entry.split('=')[1]
+                            unique_ids.add(trid)
+    except Exception as e:
+        print(f"Error reading VCF {vcf_path}: {e}")
+    return unique_ids
+
+def run_plot(trgt_cmd, genome, repeats, vcf, bam, trid, out_image, plot_type, show):
+    cmd = [
+        trgt_cmd, "plot",
+        "--genome", str(genome),
+        "--repeats", str(repeats),
+        "--vcf", str(vcf),
+        "--spanning-reads", str(bam),
+        "--repeat-id", trid,
+        "--image", str(out_image),
+        "--plot-type", plot_type,
+        "--show", show
+    ]
+    print(f"Running: {' '.join(cmd)}")
+    ret, out, err = run_cmd(cmd, check=False)
+    if ret != 0:
+        print(f"ERROR plotting {trid} ({plot_type} {show}): {err}")
+        return False, err
+    return True, ""
+
+def main():
+    print("=== TRGT Automation Pipeline ===")
+
+    # Ask if samtools & bcftools are loaded
+    if not ask_yes_no("Have you loaded samtools and bcftools?"):
+        print("\nPlease load them manually, for example:")
+        print("  module load bioinfo-tools")
+        print("  module load bcftools/1.20")
+        print("  module load samtools/1.20")
+        print("  module load trgt\n")
+        print("Once loaded, run this script again.")
+        sys.exit(1)
+
+    # Ask paths
+    reference_fasta = prompt_path("Enter path to reference genome FASTA (.fa, .fasta, .fna): ",
+                                 must_exist=True, is_dir=False,
+                                 allowed_exts=('.fa', '.fasta', '.fna'))
+
+    repeats_bed = prompt_path("Enter path to repeats BED (.bed, .bed.gz): ",
+                             must_exist=True, is_dir=False,
+                             allowed_exts=('.bed', '.bed.gz'))
+
+    bam_root = prompt_path("Enter path to folder containing BAM files (will search recursively): ",
+                          must_exist=True, is_dir=True)
+
+    output_root_name = input("Enter name for output root folder (will be created in current working directory): ").strip()
+    if not output_root_name:
+        print("Invalid folder name. Exiting.")
+        sys.exit(1)
+
+    output_root = Path.cwd() / output_root_name
+    if not output_root.exists():
+        output_root.mkdir(parents=True)
+        print(f"Created output root folder: {output_root}")
+    else:
+        print(f"Using existing output root folder: {output_root}")
+
+    bam_files = find_bam_files(bam_root)
+    if not bam_files:
+        print(f"No BAM files found under {bam_root}. Exiting.")
+        sys.exit(1)
+    print(f"Found {len(bam_files)} BAM files.")
+
+    trgt_cmd = shutil.which("trgt")
+    if not trgt_cmd:
+        print("ERROR: 'trgt' executable not found in PATH. Please install and add it to PATH.")
+        sys.exit(1)
+
+    samtools_cmd = shutil.which("samtools")
+    bcftools_cmd = shutil.which("bcftools")
+    if not samtools_cmd or not bcftools_cmd:
+        print("ERROR: 'samtools' and/or 'bcftools' not found in PATH.")
+        sys.exit(1)
+
+    # Tracking lists for final report
+    success_samples = []
+    failed_samples = []          # tuples (sample, reason)
+    failed_plots = {}            # sample_name -> list of (trid, plot_type, show, error)
+    sorted_samples = []          # samples where sorted vcf & bam were created successfully
+    unsorted_samples = []        # samples where sort failed and we used unsorted files
+    sorting_failures = []        # tuples (sample, reason) when sort failed
+    plot_tr_failures = []        # tuples (sample, trid, plot_type, show, error)
+
+    for bam_path in bam_files:
+        sample_name = bam_path.stem
+        print("\n" + "="*50)
+        print(f"Processing sample: {sample_name}")
+        print("="*50)
+
+        sample_output = output_root / sample_name
+        sample_output.mkdir(exist_ok=True, parents=True)
+        print(f"Created output folder for sample '{sample_name}': {sample_output}")
+
+        # Check BAM index (.bai)
+        bam_index = bam_path.with_suffix(bam_path.suffix + ".bai")
+        if not bam_index.exists():
+            print(f"BAM index {bam_index} not found. Creating index...")
+            ret, out, err = run_cmd([samtools_cmd, "index", str(bam_path)], check=False)
+            if ret != 0:
+                print(f"Failed to create BAM index for {bam_path}: {err}")
+                failed_samples.append((sample_name, "Failed BAM index creation"))
+                continue
+            else:
+                print(f"BAM index created: {bam_index}")
+        else:
+            print(f"BAM index found: {bam_index}")
+
+        # Check mapped reads
+        if not bam_has_mapped_reads(bam_path):
+            print(f"ERROR: BAM file {bam_path} contains NO mapped reads. Skipping sample.")
+            failed_samples.append((sample_name, "No mapped reads in BAM"))
+            continue
+
+        # Run trgt genotype
+        output_prefix = sample_output / sample_name
+        print("Running trgt genotype...")
+        cmd_genotype = [
+            trgt_cmd, "genotype",
+            "--genome", str(reference_fasta),
+            "--reads", str(bam_path),
+            "--repeats", str(repeats_bed),
+            "--output-prefix", str(output_prefix),
+            "--sample-name", sample_name
+        ]
+        ret, out, err = run_cmd(cmd_genotype, check=False)
+        if ret != 0:
+            print(f"Failed trgt genotype for sample {sample_name}: {err}")
+            failed_samples.append((sample_name, "trgt genotype failed"))
+            continue
+        print("trgt genotype completed.")
+
+        # Define unsorted outputs produced by genotype
+        vcf_unsorted = Path(str(output_prefix) + ".vcf.gz")
+        bam_spanning_unsorted = Path(str(output_prefix) + ".spanning.bam")
+
+        # Quick existence checks for unsorted genotype outputs
+        if not vcf_unsorted.exists():
+            print(f"ERROR: Expected VCF produced by genotype not found: {vcf_unsorted}")
+            failed_samples.append((sample_name, "Missing genotype VCF (vcf.gz)"))
+            continue
+        if not bam_spanning_unsorted.exists():
+            print(f"ERROR: Expected spanning BAM produced by genotype not found: {bam_spanning_unsorted}")
+            failed_samples.append((sample_name, "Missing genotype spanning BAM"))
+            continue
+
+        # Attempt to sort VCF -> desired: output_prefix.sorted.vcf.gz
+        vcf_sorted = Path(str(output_prefix) + ".sorted.vcf.gz")
+        vcf_sorted_created = False
+        print("Sorting VCF...")
+        ret, out, err = run_cmd([bcftools_cmd, "sort", "-Oz", "-o", str(vcf_sorted), str(vcf_unsorted)], check=False)
+        if ret != 0 or not vcf_sorted.exists():
+            reason = f"VCF sorting failed: {err.strip()}"
+            print(reason)
+            sorting_failures.append((sample_name, reason))
+            # We'll fall back to unsorted vcf for plotting
+            vcf_to_use = vcf_unsorted
+            unsorted_samples.append(sample_name)
+        else:
+            vcf_sorted_created = True
+            # Index sorted VCF
+            print("Indexing sorted VCF...")
+            ret, out, err = run_cmd([bcftools_cmd, "index", "-f", str(vcf_sorted)], check=False)
+            if ret != 0:
+                # Indexing failed, but sorted file exists; we will still try to use sorted VCF if possible.
+                print(f"Warning: VCF indexing failed for {vcf_sorted}: {err.strip()}")
+            vcf_to_use = vcf_sorted
+            sorted_samples.append(sample_name)
+            print(f"Sorted VCF created: {vcf_sorted}")
+
+        # Attempt to sort BAM spanning reads -> desired: output_prefix.spanning.sorted.bam
+        bam_spanning_sorted = Path(str(output_prefix) + ".spanning.sorted.bam")
+        bam_sorted_created = False
+        print("Sorting BAM spanning reads...")
+        ret, out, err = run_cmd([samtools_cmd, "sort", "-o", str(bam_spanning_sorted), str(bam_spanning_unsorted)], check=False)
+        if ret != 0 or not bam_spanning_sorted.exists():
+            reason = f"BAM spanning sorting failed: {err.strip()}"
+            print(reason)
+            # Use unsorted spanning bam
+            bam_to_use = bam_spanning_unsorted
+            # If sample not already recorded as unsorted, add it
+            if sample_name not in unsorted_samples:
+                unsorted_samples.append(sample_name)
+            sorting_failures.append((sample_name, reason))
+        else:
+            bam_sorted_created = True
+            # Index sorted BAM
+            print("Indexing sorted BAM...")
+            ret, out, err = run_cmd([samtools_cmd, "index", str(bam_spanning_sorted)], check=False)
+            if ret != 0:
+                print(f"Warning: BAM indexing failed for {bam_spanning_sorted}: {err.strip()}")
+            bam_to_use = bam_spanning_sorted
+            if sample_name not in sorted_samples:
+                sorted_samples.append(sample_name)
+            print(f"Sorted BAM created: {bam_spanning_sorted}")
+
+        # Extract TRIDs from unsorted VCF (that's what you had originally) — use unsorted VCF for extraction
+        print("Extracting TRIDs from unsorted VCF...")
+        trids = extract_trids_from_vcf(vcf_unsorted)
+        if not trids:
+            print(f"No TRIDs found in VCF for sample {sample_name}. Skipping plotting.")
+            failed_samples.append((sample_name, "No TRIDs found in VCF"))
+            continue
+        print(f"Found {len(trids)} TRIDs.")
+
+        # Generate plots per TRID using whichever vcf_to_use and bam_to_use are set
+        for trid in sorted(trids):
+            trid_folder = sample_output / trid
+            trid_folder.mkdir(exist_ok=True, parents=True)
+            plot_patterns = [
+                ("allele", "motifs", f"{trid}_allele_motifs.png"),
+                ("allele", "meth", f"{trid}_allele_meth.png"),
+                ("waterfall", "motifs", f"{trid}_waterfall_motifs.png"),
+                ("waterfall", "meth", f"{trid}_waterfall_meth.png"),
+            ]
+            for plot_type, show, filename in plot_patterns:
+                out_img = trid_folder / filename
+                success, err = run_plot(trgt_cmd, reference_fasta, repeats_bed, vcf_to_use, bam_to_use, trid, out_img, plot_type, show)
+                if not success:
+                    if sample_name not in failed_plots:
+                        failed_plots[sample_name] = []
+                    failed_plots[sample_name].append((trid, plot_type, show, err))
+                    plot_tr_failures.append((sample_name, trid, plot_type, show, err))
+
+        # If no plot failures recorded for this sample, consider it successful (even if sorting fell back)
+        if sample_name not in failed_plots:
+            success_samples.append(sample_name)
+        else:
+            # partially successful sample (genotype ok, plotting partially failed)
+            # Not marking as fully failed unless genotype or required files failed earlier.
+            print(f"Note: Some plots failed for sample {sample_name}. See report below.")
+
+    # Final report
+    print("\n" + "="*80)
+    print("Pipeline finished. Final report:\n")
+
+    # Samples successfully processed (plots completed without recorded plot errors)
+    if success_samples:
+        print("Successfully processed (plots completed):")
+        for s in sorted(success_samples):
+            print(f" - {s}")
+    else:
+        print("No samples completed all plots successfully.")
+
+    # Samples where sorting produced sorted files (at least one of VCF or BAM sorted)
+    if sorted_samples:
+        print("\nSamples with sorted outputs created (VCF and/or BAM sorted):")
+        for s in sorted(sorted_samples):
+            print(f" - {s}")
+    else:
+        print("\nNo samples had sorted outputs successfully created.")
+
+    # Samples that had to fall back to unsorted files (sorting failed)
+    if unsorted_samples:
+        print("\nSamples processed using UNSORTED files (sort failed for at least one file):")
+        for s in sorted(set(unsorted_samples)):
+            print(f" - {s}")
+    else:
+        print("\nNo samples required fallback to unsorted files.")
+
+    # Detailed sorting failures and reasons
+    if sorting_failures:
+        print("\nSorting failures (sample -> reason):")
+        for s, reason in sorting_failures:
+            print(f" - {s}: {reason}")
+    else:
+        print("\nNo sorting failures recorded.")
+
+    # Samples that failed entirely earlier (genotype missing outputs, no mapped reads, etc.)
+    if failed_samples:
+        print("\nSamples that failed (could not continue) and reasons:")
+        for s, reason in failed_samples:
+            print(f" - {s}: {reason}")
+    else:
+        print("\nNo samples failed irrecoverably (genotype produced outputs and pipeline proceeded).")
+
+    # Per-sample TRID plot failures
+    if failed_plots:
+        print("\nTRID plots that failed and reasons:")
+        for sample, failures in failed_plots.items():
+            print(f"Sample '{sample}':")
+            for trid, ptype, show, err in failures:
+                # Trim error to first line for readability
+                errline = (err.strip().splitlines()[0] if err else "No stderr provided")
+                print(f"  TRID '{trid}' plot ({ptype} {show}) failed with error:\n    {errline}")
+    else:
+        print("\nNo TRID plot failures recorded.")
+
+    # Summary counts
+    print("\nSummary counts:")
+    print(f" - Total BAMs found: {len(bam_files)}")
+    print(f" - Samples that completed plots without plot-errors: {len(success_samples)}")
+    print(f" - Samples that required unsorted fallback: {len(set(unsorted_samples))}")
+    print(f" - Samples with sorting failures recorded: {len(sorting_failures)}")
+    print(f" - Samples failed irrecoverably: {len(failed_samples)}")
+    print(f" - TR plot failures recorded: {len(plot_tr_failures)}")
+
+    print("\n" + "="*80)
+
+if __name__ == "__main__":
+    main()
